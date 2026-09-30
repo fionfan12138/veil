@@ -1,5 +1,28 @@
 import Foundation
 
+enum ConfigurationImportMode: String, CaseIterable, Identifiable {
+    case add
+    case replace
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .add: return "添加"
+        case .replace: return "覆盖并替换"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .add:
+            return "保留本机配置，追加不重复的订阅、节点、规则和分组。"
+        case .replace:
+            return "使用接收到的内容替换本机代理配置，本机端口和外观设置不变。"
+        }
+    }
+}
+
 /// 可跨设备迁移的设置。端口、开机启动、外观和实时 UI 开关保留目标 Mac 的本机值。
 struct VeilPortableSettings: Codable {
     var mode: ProxyMode

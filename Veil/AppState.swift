@@ -2009,19 +2009,33 @@ final class AppState: ObservableObject {
         return try ConfigurationTransferService.decode(backup.data)
     }
 
-    /// 完整恢复代理配置。导入前先保存 `.veil` 回滚快照，并停止当前连接；
-    /// 端口、外观、开机启动与实时 UI 开关仍采用目标 Mac 的本机设置。
-    func importConfiguration(_ payload: VeilConfigurationPayload) async throws {
+    /// 导入前保存 `.veil` 回滚快照并停止当前连接。替换模式完整迁移代理配置；
+    /// 添加模式保留本机设置，只合并不重复的数据和节点引用。
+    func importConfiguration(
+        _ payload: VeilConfigurationPayload,
+        mode: ConfigurationImportMode
+    ) async throws {
         guard !isRefreshingAllSubscriptions,
               refreshingSubscriptionIDs.isEmpty,
               !isTestingAllNodes,
               importingSubscriptionURLs.isEmpty else {
             throw VeilConfigurationError.operationInProgress
         }
-        let normalized = try ConfigurationTransferService.normalize(payload)
         let previousNodes = nodes
         let previousSubscriptions = subscriptions
         let previousSettings = settings
+        let imported: VeilConfigurationPayload
+        switch mode {
+        case .add:
+            imported = try ConfigurationTransferService.merge(
+                payload,
+                localNodes: previousNodes,
+                localSubscriptions: previousSubscriptions,
+                localSettings: previousSettings
+            )
+        case .replace:
+            imported = try ConfigurationTransferService.normalize(payload)
+        }
 
         let safetyData = try makeConfigurationData()
         let backupDate = try persistence.saveImportBackup(safetyData)
@@ -2030,10 +2044,10 @@ final class AppState: ObservableObject {
             await stopConnection()
         }
 
-        let importedSettings = normalized.settings.applying(to: previousSettings)
+        let importedSettings = imported.settings.applying(to: previousSettings)
         do {
-            try persistence.saveSubscriptions(normalized.subscriptions)
-            try persistence.saveNodes(normalized.nodes)
+            try persistence.saveSubscriptions(imported.subscriptions)
+            try persistence.saveNodes(imported.nodes)
             try persistence.saveSettings(importedSettings)
         } catch {
             try? persistence.saveSubscriptions(previousSubscriptions)
@@ -2042,13 +2056,20 @@ final class AppState: ObservableObject {
             throw error
         }
 
-        subscriptions = normalized.subscriptions
-        nodes = normalized.nodes
+        subscriptions = imported.subscriptions
+        nodes = imported.nodes
         settings = importedSettings
         nodeDelays = [:]
         lastImportBackupDate = backupDate
         restartAutoRefreshTimer()
-        showToast("已导入 \(nodes.count) 个节点")
+        switch mode {
+        case .add:
+            let addedSubscriptions = subscriptions.count - previousSubscriptions.count
+            let addedNodes = nodes.count - previousNodes.count
+            showToast("已添加 \(addedSubscriptions) 个订阅、\(addedNodes) 个节点")
+        case .replace:
+            showToast("已替换为 \(nodes.count) 个节点")
+        }
     }
 
     // MARK: - 持久化

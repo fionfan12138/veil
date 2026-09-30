@@ -16,6 +16,17 @@ private struct PendingConfigurationImport: Identifiable {
     let id = UUID()
     let payload: VeilConfigurationPayload
     let sourceName: String
+    let defaultMode: ConfigurationImportMode
+
+    init(
+        payload: VeilConfigurationPayload,
+        sourceName: String,
+        defaultMode: ConfigurationImportMode = .add
+    ) {
+        self.payload = payload
+        self.sourceName = sourceName
+        self.defaultMode = defaultMode
+    }
 }
 
 private enum ConfigurationImportSheet: Identifiable {
@@ -74,7 +85,7 @@ struct SyncView: View {
                     pending: pending,
                     isImporting: isImporting,
                     onCancel: { importSheet = nil },
-                    onImport: { importConfiguration(pending.payload) }
+                    onImport: { mode in importConfiguration(pending.payload, mode: mode) }
                 )
             }
         }
@@ -431,13 +442,16 @@ struct SyncView: View {
         }
     }
 
-    private func importConfiguration(_ payload: VeilConfigurationPayload) {
+    private func importConfiguration(
+        _ payload: VeilConfigurationPayload,
+        mode: ConfigurationImportMode
+    ) {
         guard !isImporting else { return }
         isImporting = true
         Task {
             do {
-                try await appState.importConfiguration(payload)
-                operationStatus = "配置导入完成"
+                try await appState.importConfiguration(payload, mode: mode)
+                operationStatus = mode == .add ? "配置添加完成" : "配置替换完成"
                 importSheet = nil
                 nearby.stop()
             } catch {
@@ -452,7 +466,8 @@ struct SyncView: View {
             guard let payload = try appState.latestImportBackupPayload() else { return }
             importSheet = .preview(PendingConfigurationImport(
                 payload: payload,
-                sourceName: "上一次导入前备份"
+                sourceName: "上一次导入前备份",
+                defaultMode: .replace
             ))
         } catch {
             errorMessage = error.localizedDescription
@@ -526,10 +541,25 @@ private struct UnlockVeilConfigurationSheet: View {
 }
 
 private struct ConfigurationImportPreviewSheet: View {
+    @State private var importMode: ConfigurationImportMode
+
     let pending: PendingConfigurationImport
     let isImporting: Bool
     let onCancel: () -> Void
-    let onImport: () -> Void
+    let onImport: (ConfigurationImportMode) -> Void
+
+    init(
+        pending: PendingConfigurationImport,
+        isImporting: Bool,
+        onCancel: @escaping () -> Void,
+        onImport: @escaping (ConfigurationImportMode) -> Void
+    ) {
+        self.pending = pending
+        self.isImporting = isImporting
+        self.onCancel = onCancel
+        self.onImport = onImport
+        _importMode = State(initialValue: pending.defaultMode)
+    }
 
     var body: some View {
         let summary = pending.payload.summary
@@ -560,17 +590,30 @@ private struct ConfigurationImportPreviewSheet: View {
                 Text(summary.hasChainProxy ? "已配置" : "未启用")
             }
 
+            Divider()
+
+            Picker("导入方式", selection: $importMode) {
+                ForEach(ConfigurationImportMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            Text(importMode.detail)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
             HStack {
                 Spacer()
                 Button("取消", action: onCancel)
                     .disabled(isImporting)
                 Button {
-                    onImport()
+                    onImport(importMode)
                 } label: {
                     if isImporting {
                         ProgressView().controlSize(.small)
                     } else {
-                        Text("导入并替换")
+                        Text(importMode == .add ? "添加配置" : "覆盖并替换")
                     }
                 }
                 .keyboardShortcut(.defaultAction)

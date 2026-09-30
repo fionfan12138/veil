@@ -77,6 +77,56 @@ enum ConfigurationTransferService {
         let payload: Data
     }
 
+    private struct NodeConnectionKey: Hashable {
+        let type: ProxyType
+        let server: String
+        let port: Int
+        let uuid: String?
+        let password: String?
+        let cipher: String?
+        let alterId: Int
+        let tls: Bool
+        let sni: String?
+        let host: String?
+        let path: String?
+        let network: String
+        let flow: String?
+        let publicKey: String?
+        let shortId: String?
+        let fingerprint: String?
+
+        init(_ node: ProxyNode) {
+            type = node.type
+            server = node.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            port = node.port
+            uuid = node.uuid?.lowercased()
+            password = node.password
+            cipher = node.cipher?.lowercased()
+            alterId = node.alterId
+            tls = node.tls
+            sni = node.sni?.lowercased()
+            host = node.host?.lowercased()
+            path = node.path
+            network = node.network.lowercased()
+            flow = node.flow?.lowercased()
+            publicKey = node.publicKey
+            shortId = node.shortId
+            fingerprint = node.fingerprint?.lowercased()
+        }
+    }
+
+    private struct RuleKey: Hashable {
+        let domain: String
+        let isSuffix: Bool
+        let isIP: Bool
+
+        init(_ rule: CustomRule) {
+            domain = rule.domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            isSuffix = rule.isSuffix
+            isIP = rule.isIP
+        }
+    }
+
     static func encode(
         nodes: [ProxyNode],
         subscriptions: [Subscription],
@@ -177,6 +227,140 @@ enum ConfigurationTransferService {
         return try normalize(payload)
     }
 
+    /// 把外部配置追加到本机配置。重复项沿用本机对象，并重映射所有节点引用。
+    static func merge(
+        _ incoming: VeilConfigurationPayload,
+        localNodes: [ProxyNode],
+        localSubscriptions: [Subscription],
+        localSettings: AppSettings
+    ) throws -> VeilConfigurationPayload {
+        let incoming = try normalize(incoming)
+
+        var mergedSubscriptions = localSubscriptions
+        var subscriptionIDMap: [UUID: UUID] = [:]
+        var subscriptionIDSet = Set(localSubscriptions.map(\.id))
+        var subscriptionIDByURL: [String: UUID] = [:]
+        var usedSubscriptionNames = Set<String>()
+        for subscription in localSubscriptions {
+            subscriptionIDByURL[subscriptionURLKey(subscription.url)] = subscription.id
+            usedSubscriptionNames.insert(subscription.name.lowercased())
+        }
+
+        for subscription in incoming.subscriptions {
+            let urlKey = subscriptionURLKey(subscription.url)
+            if let existingID = subscriptionIDByURL[urlKey] {
+                subscriptionIDMap[subscription.id] = existingID
+                continue
+            }
+
+            var copy = subscription
+            if subscriptionIDSet.contains(copy.id) {
+                copy.id = UUID()
+            }
+            copy.name = uniqueName(copy.name, usedNames: &usedSubscriptionNames)
+            mergedSubscriptions.append(copy)
+            subscriptionIDSet.insert(copy.id)
+            subscriptionIDByURL[urlKey] = copy.id
+            subscriptionIDMap[subscription.id] = copy.id
+        }
+
+        var mergedNodes = localNodes
+        var nodeIDMap: [UUID: UUID] = [:]
+        var nodeIndexByID: [UUID: Int] = [:]
+        var nodeIndexByConnection: [NodeConnectionKey: Int] = [:]
+        for (index, node) in mergedNodes.enumerated() {
+            nodeIndexByID[node.id] = index
+            nodeIndexByConnection[NodeConnectionKey(node)] = index
+        }
+
+        for node in incoming.nodes {
+            let mappedSubscriptionID = node.subscriptionID.flatMap { subscriptionIDMap[$0] }
+            if let index = nodeIndexByID[node.id] {
+                nodeIDMap[node.id] = mergedNodes[index].id
+                if mergedNodes[index].subscriptionID == nil, mappedSubscriptionID != nil {
+                    mergedNodes[index].subscriptionID = mappedSubscriptionID
+                }
+                continue
+            }
+
+            let connectionKey = NodeConnectionKey(node)
+            if let index = nodeIndexByConnection[connectionKey] {
+                nodeIDMap[node.id] = mergedNodes[index].id
+                if mergedNodes[index].subscriptionID == nil, mappedSubscriptionID != nil {
+                    mergedNodes[index].subscriptionID = mappedSubscriptionID
+                }
+                continue
+            }
+
+            var copy = node
+            copy.subscriptionID = mappedSubscriptionID
+            let index = mergedNodes.count
+            mergedNodes.append(copy)
+            nodeIndexByID[copy.id] = index
+            nodeIndexByConnection[connectionKey] = index
+            nodeIDMap[node.id] = copy.id
+        }
+
+        var mergedSettings = localSettings
+        var assignedNodeIDs = Set(mergedSettings.chainEntryNodeIDs)
+        assignedNodeIDs.formUnion(mergedSettings.chainExitNodeIDs)
+        appendMappedNodeIDs(
+            incoming.settings.chainEntryNodeIDs,
+            using: nodeIDMap,
+            to: &mergedSettings.chainEntryNodeIDs,
+            assigned: &assignedNodeIDs
+        )
+        appendMappedNodeIDs(
+            incoming.settings.chainExitNodeIDs,
+            using: nodeIDMap,
+            to: &mergedSettings.chainExitNodeIDs,
+            assigned: &assignedNodeIDs
+        )
+
+        var ruleKeys = Set(mergedSettings.customRules.map(RuleKey.init))
+        var ruleIDs = Set(mergedSettings.customRules.map(\.id))
+        for rule in incoming.settings.customRules where ruleKeys.insert(RuleKey(rule)).inserted {
+            var copy = rule
+            if ruleIDs.contains(copy.id) {
+                copy.id = UUID()
+            }
+            mergedSettings.customRules.append(copy)
+            ruleIDs.insert(copy.id)
+        }
+
+        var groupIndexByID: [UUID: Int] = [:]
+        var groupIndexByName: [String: Int] = [:]
+        for (index, group) in mergedSettings.customNodeGroups.enumerated() {
+            groupIndexByID[group.id] = index
+            groupIndexByName[groupNameKey(group.name)] = index
+        }
+        for group in incoming.settings.customNodeGroups {
+            let mappedNodeIDs = uniqueMappedNodeIDs(group.nodeIDs, using: nodeIDMap)
+            let existingIndex = groupIndexByID[group.id] ?? groupIndexByName[groupNameKey(group.name)]
+            if let index = existingIndex {
+                var existingIDs = Set(mergedSettings.customNodeGroups[index].nodeIDs)
+                mergedSettings.customNodeGroups[index].nodeIDs.append(
+                    contentsOf: mappedNodeIDs.filter { existingIDs.insert($0).inserted }
+                )
+            } else {
+                var copy = group
+                copy.nodeIDs = mappedNodeIDs
+                let index = mergedSettings.customNodeGroups.count
+                mergedSettings.customNodeGroups.append(copy)
+                groupIndexByID[copy.id] = index
+                groupIndexByName[groupNameKey(copy.name)] = index
+            }
+        }
+
+        let merged = VeilConfigurationPayload(
+            sourceAppVersion: incoming.sourceAppVersion,
+            subscriptions: mergedSubscriptions,
+            nodes: mergedNodes,
+            settings: mergedSettings
+        )
+        return try normalize(merged)
+    }
+
     private static func decodeEnvelope(_ data: Data) throws -> Envelope {
         guard data.count <= maximumFileSize else { throw VeilConfigurationError.fileTooLarge }
         let envelope: Envelope
@@ -189,6 +373,47 @@ enum ConfigurationTransferService {
             throw VeilConfigurationError.invalidFile
         }
         return envelope
+    }
+
+    private static func subscriptionURLKey(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func groupNameKey(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func uniqueName(_ requested: String, usedNames: inout Set<String>) -> String {
+        let trimmed = requested.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = trimmed.isEmpty ? "导入的订阅" : trimmed
+        guard usedNames.insert(base.lowercased()).inserted else {
+            var suffix = 2
+            while !usedNames.insert("\(base) \(suffix)".lowercased()).inserted {
+                suffix += 1
+            }
+            return "\(base) \(suffix)"
+        }
+        return base
+    }
+
+    private static func appendMappedNodeIDs(
+        _ incomingIDs: [UUID],
+        using mapping: [UUID: UUID],
+        to destination: inout [UUID],
+        assigned: inout Set<UUID>
+    ) {
+        for incomingID in incomingIDs {
+            guard let mappedID = mapping[incomingID], assigned.insert(mappedID).inserted else { continue }
+            destination.append(mappedID)
+        }
+    }
+
+    private static func uniqueMappedNodeIDs(
+        _ incomingIDs: [UUID],
+        using mapping: [UUID: UUID]
+    ) -> [UUID] {
+        var seen = Set<UUID>()
+        return incomingIDs.compactMap { mapping[$0] }.filter { seen.insert($0).inserted }
     }
 
     /// 清理无效引用但不更改节点/订阅 UUID，保证链式代理和自定义组在另一台 Mac 上仍能对应。
