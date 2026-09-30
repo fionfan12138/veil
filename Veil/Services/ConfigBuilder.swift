@@ -6,10 +6,26 @@ enum ConfigBuilder {
 
     /// select 组的固定名称（节点选择 / 规则都指向它；AppState 切节点时经 API 引用同一名字）
     static let selectorGroupName = "PROXY"
+    /// 链式代理生成的专用出口名；该出口是落地机副本，并通过 dialer-proxy 指向线路机。
+    private static let chainProxyBaseName = "VEIL-CHAIN"
+
+    /// 避开订阅中恰好同名的节点，确保生成的专用出口名称唯一。
+    static func chainProxyName(nodes: [ProxyNode]) -> String {
+        let existingNames = Set(nodes.map(\.name))
+        var candidate = chainProxyBaseName
+        var suffix = 2
+        while existingNames.contains(candidate) {
+            candidate = "\(chainProxyBaseName)-\(suffix)"
+            suffix += 1
+        }
+        return candidate
+    }
 
     static func build(nodes: [ProxyNode], settings: AppSettings) -> String {
         // 把用户选中的节点排到最前：mihomo 的 select 组默认选中第一个，这样「当前节点」才是真正在用的
         let ordered = orderedNodes(nodes, selectedID: settings.selectedNodeID)
+        let activeChain = activeChainNodes(nodes: nodes, settings: settings)
+        let chainProxyName = chainProxyName(nodes: nodes)
 
         var lines: [String] = []
         lines.append("mixed-port: \(settings.mixedPort)")
@@ -44,6 +60,14 @@ enum ConfigBuilder {
             for node in ordered {
                 appendProxy(node, to: &lines)
             }
+            if let activeChain {
+                appendProxy(
+                    activeChain.exit,
+                    name: chainProxyName,
+                    dialerProxy: activeChain.entry.name,
+                    to: &lines
+                )
+            }
             lines.append("")
         }
 
@@ -51,6 +75,9 @@ enum ConfigBuilder {
         lines.append("  - name: \(selectorGroupName)")
         lines.append("    type: select")
         lines.append("    proxies:")
+        if activeChain != nil {
+            lines.append("      - \(quote(chainProxyName))")
+        }
         for node in ordered {
             lines.append("      - \(quote(node.name))")
         }
@@ -85,19 +112,44 @@ enum ConfigBuilder {
         return [selected] + nodes.filter { $0.id != selectedID }
     }
 
+    /// 只有开关已打开且两栏都有首选节点时才生成链路；未配置完整时保留单节点代理行为。
+    private static func activeChainNodes(
+        nodes: [ProxyNode],
+        settings: AppSettings
+    ) -> (entry: ProxyNode, exit: ProxyNode)? {
+        guard settings.chainProxyEnabled,
+              let entryID = settings.chainEntryNodeIDs.first,
+              let exitID = settings.chainExitNodeIDs.first,
+              entryID != exitID,
+              let entry = nodes.first(where: { $0.id == entryID }),
+              let exit = nodes.first(where: { $0.id == exitID }) else {
+            return nil
+        }
+        return (entry, exit)
+    }
+
     // MARK: - 各协议
 
-    private static func appendProxy(_ node: ProxyNode, to lines: inout [String]) {
+    private static func appendProxy(
+        _ node: ProxyNode,
+        name: String? = nil,
+        dialerProxy: String? = nil,
+        to lines: inout [String]
+    ) {
+        let proxyName = name ?? node.name
         switch node.type {
-        case .vmess: appendVMess(node, to: &lines)
-        case .vless: appendVLESS(node, to: &lines)
-        case .trojan: appendTrojan(node, to: &lines)
-        case .ss: appendSS(node, to: &lines)
+        case .vmess: appendVMess(node, name: proxyName, to: &lines)
+        case .vless: appendVLESS(node, name: proxyName, to: &lines)
+        case .trojan: appendTrojan(node, name: proxyName, to: &lines)
+        case .ss: appendSS(node, name: proxyName, to: &lines)
+        }
+        if let dialerProxy {
+            lines.append("    dialer-proxy: \(quote(dialerProxy))")
         }
     }
 
-    private static func appendVMess(_ node: ProxyNode, to lines: inout [String]) {
-        lines.append("  - name: \(quote(node.name))")
+    private static func appendVMess(_ node: ProxyNode, name: String, to lines: inout [String]) {
+        lines.append("  - name: \(quote(name))")
         lines.append("    type: vmess")
         lines.append("    server: \(quote(node.server))")
         lines.append("    port: \(node.port)")
@@ -116,8 +168,8 @@ enum ConfigBuilder {
         appendTransport(node, to: &lines)
     }
 
-    private static func appendVLESS(_ node: ProxyNode, to lines: inout [String]) {
-        lines.append("  - name: \(quote(node.name))")
+    private static func appendVLESS(_ node: ProxyNode, name: String, to lines: inout [String]) {
+        lines.append("  - name: \(quote(name))")
         lines.append("    type: vless")
         lines.append("    server: \(quote(node.server))")
         lines.append("    port: \(node.port)")
@@ -156,8 +208,8 @@ enum ConfigBuilder {
         }
     }
 
-    private static func appendTrojan(_ node: ProxyNode, to lines: inout [String]) {
-        lines.append("  - name: \(quote(node.name))")
+    private static func appendTrojan(_ node: ProxyNode, name: String, to lines: inout [String]) {
+        lines.append("  - name: \(quote(name))")
         lines.append("    type: trojan")
         lines.append("    server: \(quote(node.server))")
         lines.append("    port: \(node.port)")
@@ -171,8 +223,8 @@ enum ConfigBuilder {
         appendTransport(node, to: &lines)
     }
 
-    private static func appendSS(_ node: ProxyNode, to lines: inout [String]) {
-        lines.append("  - name: \(quote(node.name))")
+    private static func appendSS(_ node: ProxyNode, name: String, to lines: inout [String]) {
+        lines.append("  - name: \(quote(name))")
         lines.append("    type: ss")
         lines.append("    server: \(quote(node.server))")
         lines.append("    port: \(node.port)")

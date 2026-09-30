@@ -1,14 +1,16 @@
 import Foundation
+import Darwin
 
 /// 内核管理：定位内置 mihomo、写配置、启动/停止子进程。
 /// 阶段 0.2 用最小配置跑通「启动/停止/健康检查」，完整配置在步骤 1.3 交给 ConfigBuilder。
 @MainActor
-final class CoreManager: ObservableObject {
-    @Published private(set) var isRunning = false
-    @Published var statusMessage = "未启动"
-
+final class CoreManager {
     private var process: Process?
     private var logHandle: FileHandle?
+    private var expectedTerminationPIDs = Set<Int32>()
+
+    /// 仅在 Veil 管理的内核意外退出时触发；主动停止不会回调。
+    var onUnexpectedTermination: ((Int32) -> Void)?
 
     /// 控制接口端口（AppState 在连接前与 settings 同步，保证 API 客户端与 config.yaml 一致）
     var controllerPort: Int
@@ -20,8 +22,10 @@ final class CoreManager: ObservableObject {
     private let configDir: URL
     /// 内核输出日志（排查问题用）
     private var logFile: URL { configDir.appendingPathComponent("mihomo.log") }
+    /// Veil 最近启动的 mihomo PID，用于退出回调与清理时维护所有权记录。
+    private var pidFile: URL { configDir.appendingPathComponent("veil-mihomo.pid") }
 
-    /// 内核进程是否真的还活着（isRunning 只表示我们启动过）
+    /// 内核进程当前是否真的还活着。
     var isProcessAlive: Bool { process?.isRunning ?? false }
 
     init(controllerPort: Int = 9090) {
@@ -52,10 +56,10 @@ final class CoreManager: ObservableObject {
     }
 
     /// 启动内核：写配置 → 拉起 mihomo 子进程。config 为空时用最小配置（阶段 0.2 兜底）。
-    /// 二进制优先用受管目录里的升级版（内核一键更新后），其次 Bundle 内置版。
+    /// 二进制从受管目录与 Bundle 内置版本中选择有效且较新的一个。
     func start(config: String? = nil) async throws {
-        stop()
-        await killLeftoverMihomo()
+        await stop()
+        await terminateOwnedLeftover()
 
         guard let binary = Self.currentBinaryURL() else {
             throw CoreError.binaryNotFound
@@ -98,39 +102,138 @@ final class CoreManager: ObservableObject {
         p.terminationHandler = { [weak self] proc in
             Task { @MainActor [weak self] in
                 guard let self, self.process === proc else { return }
+                let pid = proc.processIdentifier
+                let wasExpected = self.expectedTerminationPIDs.remove(pid) != nil
                 self.process = nil
-                self.isRunning = false
-                self.statusMessage = "内核已退出"
+                self.closeLogHandle()
+                self.removePIDFile(matching: pid)
+                if !wasExpected {
+                    self.onUnexpectedTermination?(proc.terminationStatus)
+                }
             }
         }
         try p.run()
 
         process = p
-        isRunning = true
-        statusMessage = "内核已启动"
+        try String(p.processIdentifier).write(to: pidFile, atomically: true, encoding: .utf8)
     }
 
-    /// 停止内核
-    func stop() {
-        process?.terminate()
+    /// 停止内核并等待进程真正退出，避免下一次启动抢占尚未释放的端口。
+    func stop() async {
+        guard let running = process else {
+            closeLogHandle()
+            return
+        }
+
+        let pid = running.processIdentifier
+        expectedTerminationPIDs.insert(pid)
+        running.terminate()
+        if !(await waitForExit(running, timeout: 2)) {
+            Darwin.kill(pid, SIGKILL)
+            _ = await waitForExit(running, timeout: 1)
+        }
+        if process === running {
+            process = nil
+        }
+        expectedTerminationPIDs.remove(pid)
+        removePIDFile(matching: pid)
+        closeLogHandle()
+    }
+
+    /// 退出应用时的同步停止。只用于 applicationWillTerminate，允许短暂阻塞主线程。
+    func stopSync() {
+        guard let running = process else {
+            closeLogHandle()
+            return
+        }
+        let pid = running.processIdentifier
+        expectedTerminationPIDs.insert(pid)
+        running.terminate()
+        let deadline = Date().addingTimeInterval(2)
+        while running.isRunning, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if running.isRunning {
+            Darwin.kill(pid, SIGKILL)
+        }
         process = nil
+        removePIDFile(matching: pid)
+        closeLogHandle()
+    }
+
+    /// 清理上一次异常退出留下的 Veil 自有进程。只匹配明确携带 Veil 配置目录的 mihomo，
+    /// 不使用全局 pkill，避免误杀 Clash 等其它应用启动的进程。
+    private func terminateOwnedLeftover() async {
+        let configPath = configDir.path
+        await Task.detached(priority: .utility) {
+            let ownedPIDs = Set(Self.ownedMihomoPIDs(configPath: configPath))
+            guard !ownedPIDs.isEmpty else { return }
+
+            for pid in ownedPIDs {
+                Darwin.kill(pid, SIGTERM)
+            }
+            let deadline = Date().addingTimeInterval(2)
+            while ownedPIDs.contains(where: Self.processExists), Date() < deadline {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            for pid in ownedPIDs where Self.processExists(pid) {
+                Darwin.kill(pid, SIGKILL)
+            }
+        }.value
+        try? FileManager.default.removeItem(at: pidFile)
+    }
+
+    private func waitForExit(_ target: Process, timeout: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while target.isRunning, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return !target.isRunning
+    }
+
+    private func closeLogHandle() {
         try? logHandle?.close()
         logHandle = nil
-        isRunning = false
-        statusMessage = "内核已停止"
     }
 
-    /// 杀掉上一次运行遗留的孤儿 mihomo 进程。
-    /// 应用被强杀 / Xcode Stop 时，子进程不会随父进程一起退出，会继续占着 7890/9090，
-    /// 导致新启动的内核绑定端口失败、而请求实际打到旧进程上。
-    private func killLeftoverMihomo() async {
-        await Task.detached(priority: .utility) {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-            p.arguments = ["-x", "mihomo"]
-            try? p.run()
-            p.waitUntilExit()
-        }.value
+    private func removePIDFile(matching pid: Int32) {
+        guard let value = try? String(contentsOf: pidFile, encoding: .utf8),
+              Int32(value.trimmingCharacters(in: .whitespacesAndNewlines)) == pid else { return }
+        try? FileManager.default.removeItem(at: pidFile)
+    }
+
+    /// 兼容旧版本（当时没有 PID 文件）：只扫描命令行里明确带 Veil 配置目录的 mihomo。
+    private nonisolated static func ownedMihomoPIDs(configPath: String) -> [Int32] {
+        let command = Process()
+        command.executableURL = URL(fileURLWithPath: "/bin/ps")
+        command.arguments = ["-axo", "pid=,command="]
+        let pipe = Pipe()
+        command.standardOutput = pipe
+        command.standardError = FileHandle.nullDevice
+        do {
+            try command.run()
+        } catch {
+            return []
+        }
+        try? pipe.fileHandleForWriting.close()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        command.waitUntilExit()
+        guard command.terminationStatus == 0 else { return [] }
+
+        let output = String(data: data, encoding: .utf8) ?? ""
+        return output.components(separatedBy: .newlines).compactMap { line in
+            let fields = line.trimmingCharacters(in: .whitespaces)
+                .split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+            guard fields.count == 2,
+                  let pid = Int32(fields[0]),
+                  fields[1].contains("mihomo"),
+                  fields[1].contains(configPath) else { return nil }
+            return pid
+        }
+    }
+
+    private nonisolated static func processExists(_ pid: Int32) -> Bool {
+        Darwin.kill(pid, 0) == 0 || errno == EPERM
     }
 
     /// 读取内核日志（可能为空）
@@ -151,12 +254,28 @@ final class CoreManager: ObservableObject {
     nonisolated static var managedBinaryDir: URL { supportVeilDir.appendingPathComponent("core", isDirectory: true) }
     nonisolated static var managedBinaryURL: URL { managedBinaryDir.appendingPathComponent("mihomo") }
 
-    /// 当前生效的内核二进制：受管目录里的升级版优先，其次 Bundle 内置版
+    /// 当前生效的内核二进制：受管版与内置版都存在时使用有效且版本较新的一个。
     static func currentBinaryURL() -> URL? {
-        if FileManager.default.fileExists(atPath: managedBinaryURL.path) {
+        let bundledURL = Bundle.main.url(forResource: "mihomo", withExtension: nil)
+        guard FileManager.default.fileExists(atPath: managedBinaryURL.path) else {
+            return bundledURL
+        }
+        guard let bundledURL else { return managedBinaryURL }
+
+        let managedVersion = binaryVersion(at: managedBinaryURL)
+        let bundledVersion = binaryVersion(at: bundledURL)
+        switch (managedVersion, bundledVersion) {
+        case let (.some(managed), .some(bundled)):
+            return compareVersion(managed, bundled) == .orderedAscending
+                ? bundledURL
+                : managedBinaryURL
+        case (.some, .none):
+            return managedBinaryURL
+        case (.none, .some):
+            return bundledURL
+        case (.none, .none):
             return managedBinaryURL
         }
-        return Bundle.main.url(forResource: "mihomo", withExtension: nil)
     }
 
     /// 当前内核版本：运行中走 API；未运行用二进制 `-v` 子进程读取
@@ -193,6 +312,22 @@ final class CoreManager: ObservableObject {
         guard let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let range = Range(match.range, in: text) else { return nil }
         return String(text[range])
+    }
+
+    private nonisolated static func compareVersion(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        let left = lhs.trimmingCharacters(in: CharacterSet(charactersIn: "v"))
+            .split(separator: ".")
+            .compactMap { Int($0) }
+        let right = rhs.trimmingCharacters(in: CharacterSet(charactersIn: "v"))
+            .split(separator: ".")
+            .compactMap { Int($0) }
+        for index in 0..<max(left.count, right.count) {
+            let leftPart = index < left.count ? left[index] : 0
+            let rightPart = index < right.count ? right[index] : 0
+            if leftPart < rightPart { return .orderedAscending }
+            if leftPart > rightPart { return .orderedDescending }
+        }
+        return .orderedSame
     }
 
     /// GitHub 上 MetaCubeX/mihomo 的最新版本号（tag_name；URLSession.shared 走系统代理）

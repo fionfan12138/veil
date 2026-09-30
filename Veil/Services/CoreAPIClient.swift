@@ -123,6 +123,38 @@ final class CoreAPIClient {
         }
     }
 
+    /// 通过 mihomo 自己完整建立代理连接并访问探测 URL，返回实际链路延迟。
+    /// 这比直连节点 TCP 端口更可靠：TLS、Reality、认证或上游出口异常都会被识别为失败。
+    func proxyDelay(
+        proxyName: String,
+        timeoutMilliseconds: Int = 5_000,
+        testURL: String = "https://www.gstatic.com/generate_204"
+    ) async -> Int? {
+        var components = baseComponents()
+        components.percentEncodedPath = "/proxies/\(Self.pathComponent(proxyName))/delay"
+        components.queryItems = [
+            URLQueryItem(name: "timeout", value: String(timeoutMilliseconds)),
+            URLQueryItem(name: "url", value: testURL),
+        ]
+        guard let url = components.url else { return nil }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = Double(timeoutMilliseconds) / 1_000 + 2
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let delay = (json["delay"] as? NSNumber)?.intValue,
+                  delay > 0 else {
+                return nil
+            }
+            return delay
+        } catch {
+            return nil
+        }
+    }
+
     /// 断开所有活动连接（DELETE /connections，返回 204）。
     /// 切换节点后调用：已建立的连接不会随 select 组自动迁到新节点，
     /// 不断开的话浏览器 keep-alive 等旧连接继续走旧节点，「切换」看起来不生效。

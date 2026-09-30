@@ -16,9 +16,9 @@ struct VeilApp: App {
         }
         .defaultSize(width: 760, height: 560)
         .commands {
-            // 快捷键（阶段 3.7）：⌘1-5 切页面；⌘R 各页分工（节点=测速/订阅=全部更新/日志=刷新）
+            // 快捷键：⌘1-6 切页面；节点页 ⌘R 更新订阅，日志页 ⌘R 刷新。
             CommandMenu("代理") {
-                Button(appState.isConnected ? "断开代理" : "开启代理") {
+                Button(appState.connectionToggleIsOn ? "断开代理" : "开启代理") {
                     Task { await appState.toggleConnection() }
                 }
                 .keyboardShortcut("t", modifiers: .command)
@@ -40,12 +40,14 @@ struct VeilApp: App {
                     .keyboardShortcut("1", modifiers: .command)
                 Button("节点") { appState.sidebarSelection = .nodes }
                     .keyboardShortcut("2", modifiers: .command)
-                Button("订阅") { appState.sidebarSelection = .subscriptions }
+                Button("链式代理") { appState.sidebarSelection = .chainProxy }
                     .keyboardShortcut("3", modifiers: .command)
                 Button("日志") { appState.sidebarSelection = .logs }
                     .keyboardShortcut("4", modifiers: .command)
                 Button("设置") { appState.sidebarSelection = .settings }
                     .keyboardShortcut("5", modifiers: .command)
+                Button("同步") { appState.sidebarSelection = .sync }
+                    .keyboardShortcut("6", modifiers: .command)
             }
         }
     }
@@ -91,6 +93,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 关闭主窗口不退出（常驻后台；窗口可由菜单栏/重新启动恢复）
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    /// Finder 双击 `.veil` 文件时打开同步页并交给其预览，绝不直接覆盖当前配置。
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.first(where: { $0.pathExtension.lowercased() == "veil" }) else { return }
+        AppState.current?.sidebarSelection = .sync
+        AppState.current?.pendingConfigurationImportURL = url
+        prepareForMainWindow()
+        openMainWindowAction?()
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     // MARK: - Dock / 菜单栏显隐
@@ -191,13 +203,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // 开/关代理
         let toggle = NSMenuItem(
-            title: state.isConnected ? "关闭代理" : "开启代理",
+            title: state.connectionToggleIsOn ? "关闭代理" : "开启代理",
             action: #selector(toggleConnection),
             keyEquivalent: ""
         )
         toggle.target = self
         toggle.image = NSImage(
-            systemSymbolName: state.isConnected ? "power.circle.fill" : "power",
+            systemSymbolName: state.connectionToggleIsOn ? "power.circle.fill" : "power",
             accessibilityDescription: nil
         )
         menu.addItem(toggle)

@@ -12,6 +12,10 @@ final class Persistence {
     private let decoder: JSONDecoder
     /// 数据目录（订阅/节点 JSON 所在处）
     private let dataDirectory: URL
+    /// 每次导入前保留的完整 `.veil` 回滚快照，最多保存 5 份。
+    private var importBackupDirectory: URL {
+        dataDirectory.appendingPathComponent("import-backups", isDirectory: true)
+    }
 
     private init() {
         let e = JSONEncoder()
@@ -76,6 +80,28 @@ final class Persistence {
         UserDefaults.standard.set(data, forKey: Self.settingsKey)
     }
 
+    // MARK: - 导入前回滚快照
+
+    @discardableResult
+    func saveImportBackup(_ data: Data) throws -> Date {
+        let date = Date()
+        try fileManager.createDirectory(at: importBackupDirectory, withIntermediateDirectories: true)
+        let fileName = String(format: "%.3f.veil", date.timeIntervalSince1970)
+        try data.write(to: importBackupDirectory.appendingPathComponent(fileName), options: .atomic)
+        trimImportBackups(keeping: 5)
+        return date
+    }
+
+    func latestImportBackup() -> (data: Data, date: Date)? {
+        guard let item = importBackupItems().first,
+              let data = try? Data(contentsOf: item.url) else { return nil }
+        return (data, item.date)
+    }
+
+    func latestImportBackupDate() -> Date? {
+        importBackupItems().first?.date
+    }
+
     // MARK: - 底层读写
 
     private func load<T: Decodable>(_ type: T.Type, from fileName: String) -> T? {
@@ -89,5 +115,27 @@ final class Persistence {
         let data = try encoder.encode(value)
         let url = dataDirectory.appendingPathComponent(fileName)
         try data.write(to: url, options: .atomic)
+    }
+
+    private func importBackupItems() -> [(url: URL, date: Date)] {
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: importBackupDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return urls.compactMap { url in
+            guard url.pathExtension == "veil" else { return nil }
+            let timestamp = Double(url.deletingPathExtension().lastPathComponent)
+            let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            guard let date = timestamp.map(Date.init(timeIntervalSince1970:)) ?? modified else { return nil }
+            return (url, date)
+        }
+        .sorted { $0.date > $1.date }
+    }
+
+    private func trimImportBackups(keeping limit: Int) {
+        for item in importBackupItems().dropFirst(limit) {
+            try? fileManager.removeItem(at: item.url)
+        }
     }
 }

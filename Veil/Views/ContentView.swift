@@ -38,7 +38,8 @@ struct ContentView: View {
         switch appState.sidebarSelection ?? .home {
         case .home: OverviewView()
         case .nodes: NodesView()
-        case .subscriptions: SubscriptionsView()
+        case .chainProxy: ChainProxyView()
+        case .sync: SyncView()
         case .logs: LogsView()
         case .settings: SettingsView()
         }

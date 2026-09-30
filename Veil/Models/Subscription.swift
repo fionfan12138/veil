@@ -15,7 +15,7 @@ struct Subscription: Identifiable, Codable, Hashable {
     var totalBytes: Int64?
     /// 已用流量（字节，上传 + 下载）；nil = 机场未提供
     var usedBytes: Int64?
-    /// 标签颜色（#RRGGBB）；nil = 默认蓝（accent）
+    /// 旧版本的标签颜色；界面已不再使用，暂留字段以兼容已有持久化数据。
     var colorHex: String?
 
     init(
@@ -40,7 +40,7 @@ struct Subscription: Identifiable, Codable, Hashable {
         case id, name, url, enabled, updatedAt, totalBytes, usedBytes, colorHex
     }
 
-    /// 兼容旧数据：colorHex 为后加字段，缺失按 nil（默认蓝）
+    /// 兼容各版本数据：后加字段缺失时采用默认值。
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()

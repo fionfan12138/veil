@@ -5,9 +5,10 @@ import AppKit
 enum SidebarSection: String, CaseIterable, Identifiable {
     case home
     case nodes
-    case subscriptions
+    case chainProxy
     case logs
     case settings
+    case sync
 
     var id: String { rawValue }
 
@@ -15,7 +16,8 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         switch self {
         case .home: return "首页"
         case .nodes: return "节点"
-        case .subscriptions: return "订阅"
+        case .chainProxy: return "链式代理"
+        case .sync: return "同步"
         case .logs: return "日志"
         case .settings: return "设置"
         }
@@ -25,7 +27,8 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         switch self {
         case .home: return "house"
         case .nodes: return "globe"
-        case .subscriptions: return "link"
+        case .chainProxy: return "arrow.triangle.branch"
+        case .sync: return "arrow.left.arrow.right"
         case .logs: return "list.bullet.rectangle"
         case .settings: return "gearshape"
         }
@@ -59,7 +62,7 @@ struct SidebarView: View {
                 }
             }
             .buttonStyle(.plain)
-            .help(appState.isConnected ? "点击断开代理" : "点击开启代理")
+            .help(appState.connectionToggleIsOn ? "点击断开代理" : "点击开启代理")
             .padding(.leading, 28)
             .padding(.top, 18)
             .padding(.bottom, 18)

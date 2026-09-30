@@ -79,6 +79,19 @@ struct CustomRule: Codable, Hashable, Identifiable {
     }
 }
 
+/// 用户自定义节点分组：仅保存节点引用，不复制节点配置。
+struct CustomNodeGroup: Codable, Hashable, Identifiable {
+    var id: UUID = UUID()
+    var name: String
+    var nodeIDs: [UUID]
+
+    init(id: UUID = UUID(), name: String, nodeIDs: [UUID] = []) {
+        self.id = id
+        self.name = name
+        self.nodeIDs = nodeIDs
+    }
+}
+
 /// 应用设置（存 UserDefaults）
 struct AppSettings: Codable {
     /// 系统代理端口默认值（mihomo mixed-port）
@@ -114,6 +127,14 @@ struct AppSettings: Codable {
     var lanUsername: String
     /// 局域网代理认证密码（可选）
     var lanPassword: String
+    /// 是否启用链式代理
+    var chainProxyEnabled: Bool
+    /// 线路机候选顺序（首个节点生效）
+    var chainEntryNodeIDs: [UUID]
+    /// 落地机候选顺序（首个节点生效）
+    var chainExitNodeIDs: [UUID]
+    /// 用户自定义节点分组
+    var customNodeGroups: [CustomNodeGroup]
 
     init(
         mixedPort: Int = AppSettings.defaultMixedPort,
@@ -129,7 +150,11 @@ struct AppSettings: Codable {
         autoLaunchAtLogin: Bool = false,
         allowLAN: Bool = false,
         lanUsername: String = "",
-        lanPassword: String = ""
+        lanPassword: String = "",
+        chainProxyEnabled: Bool = false,
+        chainEntryNodeIDs: [UUID] = [],
+        chainExitNodeIDs: [UUID] = [],
+        customNodeGroups: [CustomNodeGroup] = []
     ) {
         self.mixedPort = mixedPort
         self.controllerPort = controllerPort
@@ -145,6 +170,10 @@ struct AppSettings: Codable {
         self.allowLAN = allowLAN
         self.lanUsername = lanUsername
         self.lanPassword = lanPassword
+        self.chainProxyEnabled = chainProxyEnabled
+        self.chainEntryNodeIDs = chainEntryNodeIDs
+        self.chainExitNodeIDs = chainExitNodeIDs
+        self.customNodeGroups = customNodeGroups
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -152,6 +181,8 @@ struct AppSettings: Codable {
         case autoRefreshSubscriptions, autoRefreshIntervalHours, appearance
         case enableSpeedChart, enableConnectionLogs, autoLaunchAtLogin
         case allowLAN, lanUsername, lanPassword
+        case chainProxyEnabled, chainEntryNodeIDs, chainExitNodeIDs
+        case customNodeGroups
     }
 
     /// 兼容旧数据：后加字段缺失时按默认值处理（否则老设置解码失败被整体丢弃）
@@ -171,5 +202,9 @@ struct AppSettings: Codable {
         allowLAN = try container.decodeIfPresent(Bool.self, forKey: .allowLAN) ?? false
         lanUsername = try container.decodeIfPresent(String.self, forKey: .lanUsername) ?? ""
         lanPassword = try container.decodeIfPresent(String.self, forKey: .lanPassword) ?? ""
+        chainProxyEnabled = try container.decodeIfPresent(Bool.self, forKey: .chainProxyEnabled) ?? false
+        chainEntryNodeIDs = try container.decodeIfPresent([UUID].self, forKey: .chainEntryNodeIDs) ?? []
+        chainExitNodeIDs = try container.decodeIfPresent([UUID].self, forKey: .chainExitNodeIDs) ?? []
+        customNodeGroups = try container.decodeIfPresent([CustomNodeGroup].self, forKey: .customNodeGroups) ?? []
     }
 }

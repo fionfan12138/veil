@@ -26,7 +26,7 @@ struct OverviewView: View {
                     }
                 }
 
-                ConnectButton(isConnected: appState.isConnected) {
+                ConnectButton(isConnected: appState.connectionToggleIsOn) {
                     Task { await appState.toggleConnection() }
                 }
 

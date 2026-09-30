@@ -26,15 +26,9 @@ struct NodeRow: View {
     var onRefresh: (() -> Void)? = nil
     /// 是否正在刷新该节点所属订阅（按钮转圈 + 禁点）
     var isRefreshing: Bool = false
-    /// 所属订阅的标签颜色（nil = 无归属，不显示色点）
-    var tagColor: Color? = nil
-
     var body: some View {
         HStack(spacing: 12) {
             HStack(spacing: 12) {
-                if let tagColor = tagColor {
-                    ColorDot(color: tagColor, size: 9)
-                }
                 Text(node.name)
                     .font(.system(size: 15, weight: .medium))
                     .lineLimit(1)

@@ -407,7 +407,7 @@ struct SettingsView: View {
     private var appVersion: String {
         guard let info = Bundle.main.infoDictionary,
               let version = info["CFBundleShortVersionString"] as? String else {
-            return "1.0"
+            return "2.0"
         }
         return version
     }
